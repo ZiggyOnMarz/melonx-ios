@@ -1,0 +1,327 @@
+# Builds MeloNX 2.7 for iPhone with a fix for games that start from a launcher,
+# such as Metal Gear Solid 4. No Mac needed: this runs on GitHub's Mac machines,
+# which are free for public repos.
+#
+# The problem:
+# - A launcher and its game are two programs. When the launcher starts the game,
+#   MeloNX 2.7 closes the emulated system from one of that system's own threads,
+#   and waits for all of its threads to end. The thread waits for itself, so the
+#   screen stays black at 0 FPS.
+#
+# What the fix does:
+# - The launcher's thread only asks MeloNX to stop. MeloNX then closes the
+#   launcher from outside, as desktop Ryujinx does, and starts the game.
+# - MeloNX never frees the graphics memory of a program that it closed. The fix
+#   frees the launcher's graphics memory before the game loads.
+# - The log gets lines that start with "Program switch", and errors are logged
+#   after a switch, so a log file shows how far the game got.
+#
+# Games without a launcher do not use any of this code.
+#
+# The app gets its own name and ID, so it can never replace a normal MeloNX.
+
+name: Build MeloNX with the launcher fix
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The official MeloNX 2.7 source, by stossy11, October 11 2026
+  MELONX_COMMIT: 13700519f3abc4e6d7ed8a065b118b2cc59bcd67
+  # Used only if no server has the LibHac package that MeloNX 2.7 needs
+  LIBHAC_COMMIT: 23e402ebb6dedc517e34a98a033078dc0f6fd478
+  APP_ID: com.ziggyonmarz.MeloNXFix
+  APP_NAME: MeloNX Fix
+  IPA: MeloNX-2.7-launcher-fix.ipa
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+
+jobs:
+  build:
+    name: Build the app
+    # MeloNX 2.7 needs Xcode 27
+    runs-on: xcode-27
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Get the official MeloNX 2.7 source
+        run: |
+          mkdir melonx
+          cd melonx
+          git init -q
+          # The second address is a copy, used only if the official server does not answer.
+          # The commit ID is a checksum of the source, so both give the same files.
+          for url in \
+            https://starforgejo.dev/projects/MeloNX.git \
+            https://github.com/star-studios-official/melonX.git
+          do
+            echo "Trying $url"
+            if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q --depth 1 "$url" "$MELONX_COMMIT"; then
+              git checkout -q FETCH_HEAD
+              break
+            fi
+          done
+          if [ "$(git rev-parse -q --verify HEAD || true)" != "$MELONX_COMMIT" ]; then
+            echo "::error::Could not get the MeloNX 2.7 source"
+            exit 1
+          fi
+          git log -1 --format='Got %h by %an, %ad: %s'
+
+      - name: Apply the launcher fix
+        working-directory: melonx
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import sys
+
+
+          def change(path, old, new):
+              file = pathlib.Path("src") / path
+              text = file.read_text(encoding="utf-8")
+              found = text.count(old)
+              if found != 1:
+                  sys.exit(f"::error::{path}: found the code to change {found} times instead of once")
+              file.write_text(text.replace(old, new), encoding="utf-8")
+
+
+          # 1. The launcher's thread only asks MeloNX to stop. It does not wait.
+          change(
+              "Ryujinx.Library/Window/WindowBase.cs",
+              """\
+                      device.Configuration.UserChannelPersistence.ExecuteProgram(kind, value);
+
+                      Exit();
+          """,
+              """\
+                      device.Configuration.UserChannelPersistence.ExecuteProgram(kind, value);
+
+                      // A launcher starts its game here, on one of the emulated system's own threads.
+                      // Exit() waits for all of those threads to end, so this thread waited for itself.
+                      // Only ask the main loop to stop. Execute() then closes this program from outside,
+                      // and Library.Load() starts the next one.
+                      Logger.Notice.Print(LogClass.Application, $"Program switch: {kind} {value}, stopping the current program");
+
+                      _isActive = false;
+                      _inputUpdatedEvent.Set();
+          """,
+          )
+
+          # 2. After a switch only: free the old program's graphics, and forget the old program.
+          change(
+              "Ryujinx.Library/Library.cs",
+              """\
+                      _window.Execute();
+
+                      _emulationContext.Dispose();
+                      _window.Dispose();
+          """,
+              """\
+                      _window.Execute();
+
+                      _emulationContext.Dispose();
+
+                      // True only when a launcher asked for another program. Other games end as before.
+                      bool switchProgram = _userChannelPersistence.ShouldRestart;
+
+                      if (switchProgram)
+                      {
+                          // Nothing else frees the graphics of a closed program, and the next program needs
+                          // that memory. Desktop Ryujinx uses the same order.
+                          try
+                          {
+                              _emulationContext.DisposeGpu();
+                              Logger.Notice.Print(LogClass.Application, "Program switch: old graphics released");
+                          }
+                          catch (Exception exception)
+                          {
+                              Logger.Notice.Print(LogClass.Application, $"Program switch: old graphics not released: {exception}");
+                          }
+                      }
+
+                      _window.Dispose();
+
+                      if (switchProgram)
+                      {
+                          // The app can still call in here, for example when a controller connects.
+                          // It must not reach the closed program.
+                          _window = null;
+                          _emulationContext = null;
+                      }
+          """,
+          )
+
+          # 3. Log the start of the next program. Errors are off by default, so turn them on here.
+          change(
+              "Ryujinx.Library/Library.cs",
+              """\
+                          _userChannelPersistence.ShouldRestart = false;
+          """,
+              """\
+                          _userChannelPersistence.ShouldRestart = false;
+
+                          Logger.SetEnable(LogLevel.Error, true);
+                          Logger.Notice.Print(LogClass.Application, $"Program switch: loading program {_userChannelPersistence.Index}");
+          """,
+          )
+
+          # 4. Let the render thread finish its work before its renderer goes away.
+          change(
+              "Ryujinx.Graphics.Gpu/GpuContext.cs",
+              """\
+                      RunDeferredActions();
+
+                      Renderer.Dispose();
+          """,
+              """\
+                      RunDeferredActions();
+
+                      if (Renderer is Ryujinx.Graphics.GAL.Multithreading.ThreadedRenderer threaded)
+                      {
+                          threaded.FlushThreadedCommands();
+                      }
+
+                      Renderer.Dispose();
+          """,
+          )
+          PY
+          git --no-pager diff
+
+      - name: Give the app its own name and ID
+        working-directory: melonx
+        run: |
+          project=src/MeloNX/MeloNX.xcodeproj/project.pbxproj
+          sed -i '' "s/com\.stossy11\.MeloNX/$APP_ID/g" "$project"
+          grep "PRODUCT_BUNDLE_IDENTIFIER" "$project" | sort -u
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $APP_NAME" src/MeloNX/MeloNX/Info.plist
+
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          xcodebuild -version
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: melonx/global.json
+
+      - name: Find the LibHac package
+        working-directory: melonx
+        run: |
+          version="$(sed -n 's/.*Include="Ryujinx.LibHac" Version="\([^"]*\)".*/\1/p' Directory.Packages.props)"
+          test -n "$version"
+          use_feed() {
+            sed -i '' "s#<add key=\"LibHacAlpha\" value=\"[^\"]*\"#<add key=\"LibHacAlpha\" value=\"$1\"#" nuget.config
+            grep LibHacAlpha nuget.config | head -n 1
+          }
+          for feed in \
+            https://starforgejo.dev/api/packages/Ryulynx/nuget \
+            https://git.ryujinx.app/api/packages/projects/nuget \
+            https://git.ryujinx.app/api/packages/ryubing/nuget
+          do
+            if curl -fsSL -m 60 -o "$RUNNER_TEMP/feed.json" "$feed/registration/ryujinx.libhac/index.json" &&
+              grep -q "\"$version\"" "$RUNNER_TEMP/feed.json"; then
+              echo "LibHac $version comes from $feed"
+              use_feed "$feed/index.json"
+              exit 0
+            fi
+          done
+          echo "::warning::No server has LibHac $version, so this run builds it from its source"
+          git clone -q https://starforgejo.dev/archive/LibHac_Ryubing.git "$RUNNER_TEMP/libhac"
+          git -C "$RUNNER_TEMP/libhac" checkout -q "$LIBHAC_COMMIT"
+          (cd "$RUNNER_TEMP/libhac" && ./build.sh Codegen)
+          dotnet pack "$RUNNER_TEMP/libhac/src/LibHac/LibHac.csproj" -c Release -p:Version="$version" -o "$RUNNER_TEMP/libhac-feed"
+          use_feed "$RUNNER_TEMP/libhac-feed"
+
+      - name: Build the emulator
+        working-directory: melonx
+        run: |
+          dotnet publish -c Release -r ios-arm64 -p:ExtraDefineConstants=DISABLE_UPDATER src/Ryujinx.Library --self-contained true
+          ls -lh src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native/Ryujinx.Library.dylib
+
+      - name: Build the app
+        working-directory: melonx
+        run: |
+          xcodebuild -project src/MeloNX/MeloNX.xcodeproj -scheme MeloNX -resolvePackageDependencies
+          xcodebuild build \
+            -project src/MeloNX/MeloNX.xcodeproj \
+            -scheme MeloNX \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
+
+      - name: Make the IPA
+        working-directory: melonx
+        run: |
+          mkdir -p ipa/Payload
+          app=ipa/Payload/MeloNX.app
+          ditto build/DerivedData/Build/Products/Release-iphoneos/MeloNX.app "$app"
+
+          # The fix must be in the emulator file that is inside the app
+          python3 - "$app/Frameworks/Ryujinx.Library.dylib" <<'PY'
+          import pathlib
+          import sys
+
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          for text in ("stopping the current program", "Program switch: old graphics released"):
+              if text.encode("utf-16-le") not in data and text.encode() not in data:
+                  sys.exit(f"::error::The app does not contain the fix: {text}")
+          print("The launcher fix is in the app")
+          PY
+
+          # Sideloading tools copy the permissions that they find in the app, so sign it with them.
+          # The increased memory limit is one of them, and MeloNX does not start games without it.
+          find "$app/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -print0 |
+            xargs -0 -n 1 codesign --force --sign - --timestamp=none
+          for extension in "$app"/PlugIns/*.appex; do
+            codesign --force --sign - --timestamp=none \
+              --entitlements src/MeloNX/MeloNXRamDonor/MeloNXRamDonor.entitlements "$extension"
+          done
+          codesign --force --sign - --timestamp=none \
+            --entitlements src/MeloNX/MeloNX/MeloNX.entitlements "$app"
+          codesign --verify --deep --strict "$app"
+
+          (cd ipa && zip -qry "$GITHUB_WORKSPACE/$IPA" Payload)
+          ls -lh "$GITHUB_WORKSPACE/$IPA"
+          {
+            echo "### Done"
+            echo
+            echo "1. Download **$IPA** from Artifacts below."
+            echo "2. In LiveContainer, tap the plus and select the file."
+            echo "3. The app is **$APP_NAME**. It has its own folder, so your normal MeloNX does not change."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.IPA }}
+          archive: false
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload the Xcode log if the build failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xcode-logs
+          path: melonx/build/DerivedData/Logs
+          if-no-files-found: ignore
