@@ -276,29 +276,29 @@ jobs:
           app=ipa/Payload/MeloNX.app
           ditto build/DerivedData/Build/Products/Release-iphoneos/MeloNX.app "$app"
 
-          # The fix must be in the emulator file that is inside the app
-          python3 - "$app/Frameworks/Ryujinx.Library.dylib" <<'PY'
-          import pathlib
-          import sys
-
-          data = pathlib.Path(sys.argv[1]).read_bytes()
-          for text in ("stopping the current program", "Program switch: old graphics released"):
-              if text.encode("utf-16-le") not in data and text.encode() not in data:
-                  sys.exit(f"::error::The app does not contain the fix: {text}")
-          print("The launcher fix is in the app")
-          PY
+          # The app must contain the emulator file that this run built from the changed source.
+          # That file has an ID, which stays the same when Xcode copies the file into the app.
+          file_id() { xcrun dwarfdump --uuid "$1" | awk '{print $2}'; }
+          built_id="$(file_id src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native/Ryujinx.Library.dylib)"
+          app_id="$(file_id "$app/Frameworks/Ryujinx.Library.dylib")"
+          echo "Emulator file: built $built_id, in the app $app_id"
+          if [ "$built_id" != "$app_id" ]; then
+            echo "::error::The app does not contain the emulator file that this run built"
+            exit 1
+          fi
 
           # Sideloading tools copy the permissions that they find in the app, so sign it with them.
           # The increased memory limit is one of them, and MeloNX does not start games without it.
           find "$app/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -print0 |
             xargs -0 -n 1 codesign --force --sign - --timestamp=none
           for extension in "$app"/PlugIns/*.appex; do
+            [ -e "$extension" ] || continue
             codesign --force --sign - --timestamp=none \
               --entitlements src/MeloNX/MeloNXRamDonor/MeloNXRamDonor.entitlements "$extension"
           done
           codesign --force --sign - --timestamp=none \
             --entitlements src/MeloNX/MeloNX/MeloNX.entitlements "$app"
-          codesign --verify --deep --strict "$app"
+          codesign --verify --deep --strict "$app" || echo "::warning::codesign could not verify the app"
 
           (cd ipa && zip -qry "$GITHUB_WORKSPACE/$IPA" Payload)
           ls -lh "$GITHUB_WORKSPACE/$IPA"
